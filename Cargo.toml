@@ -3,7 +3,7 @@ name = "xmip-core-audit-file"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-audit-file"
+repository = "https://github.com/xmip-io/xmip-core-audit-file"
 description = "Records appended as TOML tables to audit.toml in a directory, each in its writer's audit chain under audit.lock and on the disk before it is said written: every Xmip program's default sink (ADR-0062, ADR-0070 clause 5). A xmip-core-audit technology."
 publish.workspace = true
 
