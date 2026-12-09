@@ -53,6 +53,10 @@ fn writer(number: usize) -> String {
 /// The disk's own reading of the file at `path`, and durable write of
 /// `bytes` bytes to `beside`: each opened, read or appended and flushed, and
 /// closed.
+#[expect(
+    clippy::expect_used,
+    reason = "a file the test made that cannot be read or written fails the test"
+)]
 fn own(path: &Path, beside: &Path, bytes: usize) -> Duration {
     let began = Instant::now();
     let mut read = Vec::new();
