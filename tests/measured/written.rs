@@ -46,6 +46,10 @@ fn record(number: usize) -> AuditRecord {
 
 /// The disk's own durable write of `bytes` bytes to `beside`: opened,
 /// appended, flushed and closed.
+#[expect(
+    clippy::expect_used,
+    reason = "a file the test made that cannot be written fails the test"
+)]
 fn durable(beside: &Path, bytes: usize) -> Duration {
     let text = vec![b'#'; bytes];
     let began = Instant::now();

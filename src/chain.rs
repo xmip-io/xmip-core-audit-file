@@ -23,11 +23,11 @@
 //! amendment 2026-11-13) — so a file this process left whole at the length
 //! it has now is never read again.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
 use memchr::memmem::{self, Finder, FinderRev};
 use xcore::audit_chain::{FIRST, Head};
@@ -38,7 +38,7 @@ use audit::audit_record::writer_line;
 
 /// The file beside `audit.toml` an appender holds while it appends: the
 /// operating system's own lock, which ends with the process.
-pub const LOCK_NAME: &str = "audit.lock";
+pub(crate) const LOCK_NAME: &str = "audit.lock";
 
 /// How much of the file's end is read first to find a writer's last
 /// record; four times more each time it is not there.
@@ -59,17 +59,14 @@ struct Tail {
     whole: bool,
 }
 
-fn tails() -> &'static Mutex<HashMap<PathBuf, Tail>> {
-    static TAILS: LazyLock<Mutex<HashMap<PathBuf, Tail>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-    &TAILS
-}
+/// What this process knows of each file it appends to.
+static TAILS: Mutex<BTreeMap<PathBuf, Tail>> = Mutex::new(BTreeMap::new());
 
 /// Whether this process left the file at `path` whole at `length`, the
 /// length it has now: its own append ended it there, and nothing changed
 /// its length since — so its end needs no seal, and is not read.
 pub(crate) fn whole_at(path: &Path, length: u64) -> bool {
-    tails()
+    TAILS
         .locked()
         .get(path)
         .is_some_and(|tail| tail.looked && tail.whole && tail.length == length)
@@ -80,44 +77,67 @@ pub(crate) fn whole_at(path: &Path, length: u64) -> bool {
 /// only reads and is opened only where there is something to read: the
 /// file is open for writing only for the write.
 pub(crate) fn head(path: &Path, length: u64, writer: &str) -> io::Result<Head> {
-    let mut all = tails().locked();
-    let tail = all.entry(path.to_path_buf()).or_default();
-    if length < tail.length {
-        *tail = Tail::default();
-    }
-    let mut file = None;
-    if tail.looked && length > tail.length {
-        let appended = read_from(file.insert(File::open(path)?), tail.length, length)?;
-        for entry in parse(&appended).entries {
-            if let Some(writer) = entry.writer.clone() {
-                tail.heads.insert(writer, head_of(&entry));
-            }
-        }
-        tail.whole = false;
-    }
-    tail.length = length;
-    tail.looked = true;
-    if let Some(head) = tail.heads.get(writer) {
-        return Ok(*head);
-    }
-    let head = match (length, file) {
-        (0, _) => Head::GENESIS,
-        (_, Some(mut file)) => from_the_end(&mut file, length, writer)?,
-        (_, None) => from_the_end(&mut File::open(path)?, length, writer)?,
-    };
-    tail.heads.insert(writer.to_string(), head);
-    Ok(head)
+    // The file's tail is taken out while the file is read, so no lock of
+    // this process is held across the reading; the lock beside the file,
+    // which the caller holds, keeps every other appender of it out meanwhile.
+    let taken = TAILS.locked().remove_entry(path);
+    let (path_kept, mut tail) = taken.unwrap_or_else(|| (path.to_path_buf(), Tail::default()));
+    let head = tail.head(path, length, writer);
+    TAILS.locked().insert(path_kept, tail);
+    head
 }
 
 /// `writer` appended its record `head` to `path`, which is now `length`
 /// long and ends whole.
-pub(crate) fn appended(path: &Path, writer: &str, head: Head, length: u64) {
-    let mut all = tails().locked();
-    let tail = all.entry(path.to_path_buf()).or_default();
-    tail.length = length;
-    tail.looked = true;
-    tail.whole = true;
-    tail.heads.insert(writer.to_string(), head);
+pub(crate) fn appended(path: &Path, writer: String, head: Head, length: u64) {
+    let mut all = TAILS.locked();
+    if let Some(tail) = all.get_mut(path) {
+        tail.appended(writer, head, length);
+    } else {
+        let mut tail = Tail::default();
+        tail.appended(writer, head, length);
+        all.insert(path.to_path_buf(), tail);
+    }
+}
+
+impl Tail {
+    /// [`head`], brought up to date from the file at `path`.
+    fn head(&mut self, path: &Path, length: u64, writer: &str) -> io::Result<Head> {
+        if length < self.length {
+            *self = Self::default();
+        }
+        let mut file = None;
+        if self.looked && length > self.length {
+            let appended = read_from(file.insert(File::open(path)?), self.length, length)?;
+            for entry in parse(&appended).entries {
+                let head = head_of(&entry);
+                if let Some(writer) = entry.writer {
+                    self.heads.insert(writer, head);
+                }
+            }
+            self.whole = false;
+        }
+        self.length = length;
+        self.looked = true;
+        if let Some(head) = self.heads.get(writer) {
+            return Ok(*head);
+        }
+        let head = match (length, file) {
+            (0, _) => Head::GENESIS,
+            (_, Some(mut file)) => from_the_end(&mut file, length, writer)?,
+            (_, None) => from_the_end(&mut File::open(path)?, length, writer)?,
+        };
+        self.heads.insert(writer.to_owned(), head);
+        Ok(head)
+    }
+
+    /// [`appended`], to this file's tail.
+    fn appended(&mut self, writer: String, head: Head, length: u64) {
+        self.length = length;
+        self.looked = true;
+        self.whole = true;
+        self.heads.insert(writer, head);
+    }
 }
 
 fn head_of(entry: &AuditEntry) -> Head {
@@ -129,7 +149,8 @@ fn head_of(entry: &AuditEntry) -> Head {
 
 /// The bytes from `start` to `end`.
 fn read_from(file: &mut File, start: u64, end: u64) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
+    // Room for them all where the length fits; read to the end either way.
+    let mut bytes = Vec::with_capacity(usize::try_from(end - start).unwrap_or_default());
     read_into(file, start, end, &mut bytes)?;
     Ok(bytes)
 }
@@ -188,7 +209,7 @@ fn searched(read: &[u8], unsearched: usize, line: &[u8], writer: &str, whole: bo
     let headed = FinderRev::new(HEADER);
     for at in named(&read[..end], line).into_iter().rev() {
         let begins = headed.rfind(&read[..at]).map(|header| header + 1);
-        let Some(begins) = begins.or(whole.then_some(0)) else {
+        let Some(begins) = begins.or_else(|| whole.then_some(0)) else {
             return Reading::Further(at + 1);
         };
         let ends = memmem::find(&read[at..], HEADER).map_or(read.len(), |header| at + header + 1);
@@ -223,7 +244,7 @@ fn named(bytes: &[u8], line: &[u8]) -> Vec<usize> {
 /// would not know it.
 #[cfg(test)]
 pub(crate) fn forget(path: &Path) {
-    tails().locked().remove(path);
+    TAILS.locked().remove(path);
 }
 
 #[cfg(test)]
@@ -392,7 +413,7 @@ mod tests {
             .append(true)
             .open(path)
             .expect("opened");
-        std::io::Write::write_all(&mut file, text.as_bytes()).expect("written");
+        io::Write::write_all(&mut file, text.as_bytes()).expect("written");
     }
 
     /// A writer last met windows back goes on from its last record wherever

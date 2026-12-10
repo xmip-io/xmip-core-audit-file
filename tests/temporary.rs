@@ -33,18 +33,21 @@ fn a_record_kept_after_the_test_let_go_of_its_folder_does_not_make_it_again() {
     let (started, busy) = mpsc::channel();
     let (release, held) = mpsc::channel::<()>();
     keeper::later(move || {
-        let _ = started.send(());
-        let _ = held.recv_timeout(HELD);
+        started.send(()).expect("the test waits for it");
+        held.recv_timeout(HELD)
+            .expect("the test releases the keeper");
     });
     busy.recv_timeout(HELD).expect("the keeper took the first");
     keeper::later(move || {
-        let _ = audit.record(
-            "event.unsubscribe",
-            ExecutionPhase::Finished,
-            Severity::Information,
-            Some("closed"),
-            BTreeMap::new(),
-        );
+        audit
+            .record(
+                "event.unsubscribe",
+                ExecutionPhase::Finished,
+                Severity::Information,
+                Some("closed"),
+                BTreeMap::new(),
+            )
+            .expect("recorded while the folder is there");
     });
 
     // The keeper goes on once the drop waits for it, its settle queued
@@ -56,7 +59,7 @@ fn a_record_kept_after_the_test_let_go_of_its_folder_does_not_make_it_again() {
             while keeper::waiting() < 2 && !dropped.load(Ordering::SeqCst) {
                 thread::yield_now();
             }
-            let _ = release.send(());
+            release.send(()).expect("the keeper holds the receiver");
         })
     };
     drop(folder);

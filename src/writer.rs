@@ -20,12 +20,13 @@
 //! record on Windows on 2026-11-13, when the durable write itself was
 //! 1.6 ms.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 use xcore::audit_chain::Head;
 use xcore::lock::Locked;
@@ -55,27 +56,63 @@ struct State {
     writing: bool,
     /// What became of each record written, by its number, until its caller
     /// takes it.
-    kept: HashMap<u64, Result<(), String>>,
+    kept: HashMap<u64, Result<(), Unwritten>>,
 }
+
+/// Why a group of records was not written: what every record in it is
+/// told, each its own copy of the one reason.
+#[derive(Clone, Debug)]
+pub(crate) enum Unwritten {
+    /// The file or the lock beside it refused.
+    Io(Arc<io::Error>),
+    /// Writing the group panicked; the panic hook has said what panicked.
+    Panicked,
+}
+
+impl fmt::Display for Unwritten {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(out, "{error}"),
+            Self::Panicked => out.write_str("its write panicked"),
+        }
+    }
+}
+
+impl std::error::Error for Unwritten {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(&**error),
+            Self::Panicked => None,
+        }
+    }
+}
+
+/// The writers of this process, one for each directory.
+static WRITERS: Mutex<BTreeMap<PathBuf, Arc<Writer>>> = Mutex::new(BTreeMap::new());
 
 /// The writer of the audit file in `directory`, the one of this process.
 pub(crate) fn of(directory: &Path) -> Arc<Writer> {
-    static WRITERS: LazyLock<Mutex<HashMap<PathBuf, Arc<Writer>>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
     let mut writers = WRITERS.locked();
-    Arc::clone(writers.entry(directory.to_path_buf()).or_insert_with(|| {
-        Arc::new(Writer {
-            directory: directory.to_path_buf(),
-            state: Mutex::new(State::default()),
-            told: Wake::new(),
-        })
-    }))
+    if let Some(writer) = writers.get(directory) {
+        return Arc::clone(writer);
+    }
+    let writer = Arc::new(Writer {
+        directory: directory.to_path_buf(),
+        state: Mutex::new(State::default()),
+        told: Wake::new(),
+    });
+    writers.insert(directory.to_path_buf(), Arc::clone(&writer));
+    writer
 }
 
 impl Writer {
     /// `record` appended and on the disk, with every record waiting with
     /// it; or why the group it was written in was not.
-    pub(crate) fn keep(&self, record: &AuditRecord) -> Result<(), String> {
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the guard is taken again for each turn of the loop, which reads it at its top"
+    )]
+    pub(crate) fn keep(&self, record: &AuditRecord) -> Result<(), Unwritten> {
         let mut state = self.state.locked();
         let mine = state.next;
         state.next += 1;
@@ -91,10 +128,10 @@ impl Writer {
             state.writing = true;
             let group = std::mem::take(&mut state.waiting);
             drop(state);
-            let records: Vec<&AuditRecord> = group.iter().map(|(_, record)| record).collect();
-            let written = catch_unwind(AssertUnwindSafe(|| self.written(&records)))
-                .unwrap_or_else(|_| Err(io::Error::other("its write panicked")))
-                .map_err(|error| error.to_string());
+            let written = match catch_unwind(AssertUnwindSafe(|| self.written(&group))) {
+                Ok(written) => written.map_err(|error| Unwritten::Io(Arc::new(error))),
+                Err(_panicked) => Err(Unwritten::Panicked),
+            };
             state = self.state.locked();
             for (number, _) in &group {
                 state.kept.insert(*number, written.clone());
@@ -107,7 +144,7 @@ impl Writer {
     /// `records` appended in one write, in order, each in its writer's
     /// chain, after the seal an unfinished table needs, and flushed to the
     /// disk; holding the lock beside the file throughout.
-    fn written(&self, records: &[&AuditRecord]) -> io::Result<()> {
+    fn written(&self, group: &[(u64, AuditRecord)]) -> io::Result<()> {
         let lock = self.locked()?;
         let path = self.directory.join(FILE_NAME);
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
@@ -117,8 +154,8 @@ impl Writer {
         } else {
             seal(&path, length)?.unwrap_or_default()
         };
-        let mut heads: HashMap<String, Head> = HashMap::new();
-        for record in records {
+        let mut heads: BTreeMap<String, Head> = BTreeMap::new();
+        for (_, record) in group {
             let writer = record.origin.writer();
             let head = match heads.get(&writer) {
                 Some(head) => *head,
@@ -137,7 +174,7 @@ impl Writer {
         }
         let length = length + u64::try_from(text.len()).unwrap_or(u64::MAX);
         for (writer, head) in heads {
-            chain::appended(&path, &writer, head, length);
+            chain::appended(&path, writer, head, length);
         }
         // The lock ends as it is dropped, after the flush.
         drop(lock);
@@ -186,18 +223,24 @@ fn seal(path: &Path, length: u64) -> io::Result<Option<String>> {
     Ok(sealing(&end[..last]))
 }
 
-/// The directory's entry for a file just made, on the disk too: what a
-/// flush of the file itself does not cover where the directory is a file
-/// of its own (Unix).
-#[cfg(unix)]
-fn durable_entry(directory: &Path) -> io::Result<()> {
-    File::open(directory)?.sync_all()
-}
-
-/// Elsewhere the file's own flush is all there is: the standard library
-/// opens no directory to flush on Windows.
-#[cfg(not(unix))]
-#[allow(clippy::unnecessary_wraps)]
-const fn durable_entry(_directory: &Path) -> io::Result<()> {
-    Ok(())
+cfg_select! {
+    unix => {
+        /// The directory's entry for a file just made, on the disk too: what
+        /// a flush of the file itself does not cover where the directory is
+        /// a file of its own (Unix).
+        fn durable_entry(directory: &Path) -> io::Result<()> {
+            File::open(directory)?.sync_all()
+        }
+    }
+    _ => {
+        /// Elsewhere the file's own flush is all there is: the standard
+        /// library opens no directory to flush on Windows.
+        #[expect(
+            clippy::unnecessary_wraps,
+            reason = "the same shape as the Unix one, which can fail"
+        )]
+        const fn durable_entry(_directory: &Path) -> io::Result<()> {
+            Ok(())
+        }
+    }
 }
