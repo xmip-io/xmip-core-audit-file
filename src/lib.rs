@@ -61,6 +61,13 @@ impl FileSink {
 }
 
 impl AuditSink for FileSink {
+    fn read(
+        &self,
+        query: &audit::audit_query::AuditQuery,
+    ) -> Option<Result<audit::audit_read::AuditRead, audit::audit_read::Unread>> {
+        Some(audit::audit_read::query(Some(&self.directory), query))
+    }
+
     /// `record` appended in its writer's chain and on the disk, or why not.
     fn write(&self, record: &AuditRecord) -> Result<(), AuditError> {
         writer::of(&self.directory).keep(record).map_err(|error| {

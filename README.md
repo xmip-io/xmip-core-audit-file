@@ -8,6 +8,8 @@ the directory it was told, else the one `XMIP_AUDIT_DIRECTORY` names, else
 none and the operating system's log. Where that directory is, is audit's
 one rule (`audit::audit_store::directory`), which audit's reader reads the
 file by: the sink writes where every surface reads.
+Its `AuditSink::read` capability uses that same directory and the audit module's
+bounded reader; a connected request supplies a query, never a path.
 
 | Item | What it is |
 | --- | --- |
