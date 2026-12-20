@@ -15,7 +15,7 @@ fn a_cluster_query_never_returns_another_clusters_records_or_host_records() {
     let first = ProgramAudit::new("first-node", Some(FileSink::new(&*at)));
     first.locate(&cluster.node_scope(0));
     let second = ProgramAudit::new("other-node", Some(FileSink::new(&*at)));
-    let elsewhere = format!("xmip:///{}/node/another", cluster.other());
+    let elsewhere = format!("xmip:///{}/node/{}", cluster.other(), cluster.node(0).name);
     second.locate(&elsewhere);
     let host = ProgramAudit::new("outside-clusters", Some(FileSink::new(&*at)));
     for program in [&first, &second, &host] {
